@@ -5,7 +5,7 @@ import unittest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, ROOT)
 
-from algo import algo3beta1 as beta  # noqa: E402
+from algo import algo3 as beta  # noqa: E402
 from algo.algo_base import TouchAction, TouchEvent  # noqa: E402
 from note import Note  # noqa: E402
 

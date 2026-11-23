@@ -1,5 +1,9 @@
-"""激进的指针规划算法
+"""激进的指针规划算法（algo3beta1：独立实验分支，algo3 不做修改，但现已合并NF算法，后期会开发algo3beta2）
 这种算法把hold拆分成一个tap和若干个drag，各自规划
+
+实验分支新增：
+  - FLICK 轨迹以 1 ms 步长做 NF 判定（algo3 为 5 ms 采样）
+  - DRAG/HOLD 延续的 DOWN 与每个 MOVE 在其自身时刻做 NF 校验，并记录违规
 
 噪域规则：
   - TAP/FLICK 的触点必须落在噪域外，且到判定线的垂直距离 >= MIN_DIST，
@@ -124,6 +128,7 @@ flick_start = -50
 flick_end = 50
 flick_scale_factor = 100
 flick_step = 5  # flick滑动时每隔多少ms发送一次MOVE
+flick_check_step = 1  # 轨迹校验步长(ms)，比发送步长细，避免采样漏检
 drag_step = 8  # hold延续时每隔多少ms发送一次MOVE，过密会导致游戏卡顿
 release_ms = 300  # 指针空闲超过该时长即抬起
 MIN_PRESS_MS = 40  # 单次按压的最短持续时间，过短的按压游戏可能无法识别
@@ -140,7 +145,7 @@ def flick_path_clear(blocks: BlockAreas, t_ms: int, x0: float, y0: float, dx: fl
                      min_dist: float = 0.0) -> bool:
     """滑动轨迹的每个采样点都不在噪域(含动态边距)内，且满足判定线垂直距离约束"""
     duration = flick_end - flick_start
-    for t in range(t_ms, t_ms + duration + 1, flick_step):
+    for t in range(t_ms, t_ms + duration + 1, flick_check_step):
         k = (t - t_ms) / duration
         px, py = x0 + dx * k, y0 + dy * k
         if not (0 <= px <= 1280 and 0 <= py <= 720):
@@ -154,6 +159,25 @@ def flick_path_clear(blocks: BlockAreas, t_ms: int, x0: float, y0: float, dx: fl
             except ValueError:
                 return False
     return True
+
+
+# ---- 实验分支：指针路径 NF 校验（只记录，不改变事件） ----
+NF_CHECK_STEP_MS = 1  # 路径校验步长(ms)
+
+
+def path_nf_violations(blocks: BlockAreas, t_start_ms: int, t_end_ms: int,
+                       path_at, step_ms: int = NF_CHECK_STEP_MS) -> list[tuple[int, float, float]]:
+    """对 [t_start_ms, t_end_ms] 区间内的指针路径逐 step_ms 采样，返回所有落在噪域内的采样点。
+
+    path_at(t_ms) -> (x, y) 给出 t 时刻的指针真实位置（像素，y 向下）。
+    返回 [(t_ms, x, y), ...]；为空表示该区间无 NF 冲突。
+    """
+    hits: list[tuple[int, float, float]] = []
+    for t in range(t_start_ms, t_end_ms + 1, step_ms):
+        x, y = path_at(t)
+        if blocks.blocked(x, y, t / 1000, margin_at(t / 1000)):
+            hits.append((t, x, y))
+    return hits
 
 
 def find_clear_press(blocks: BlockAreas, t_ms: int, pos: tuple[float, float], duration: int,
@@ -233,6 +257,11 @@ class PointerAllocator:
         self.last_timestamp = None
         self.reserved = set()
         self.skipped = []
+        self.tags: dict[tuple[int, int], tuple[int, float]] = {}  # (pointer, DOWN ms) -> (note type, normal angle)
+        self.last_pos: dict[int, tuple[int, float, float]] = {}  # pointer id -> (ms, x, y) of last sent event
+        self.drag_failures: list[tuple[int, int, float, float, int]] = []  # (ms, note type, x, y, pointer id)
+        self.guard_moves = 0
+        self.guard_failures = 0
         self.created_count = 0
         self.reuse_count = 0
         self.allocation_failures = 0
@@ -314,16 +343,22 @@ class PointerAllocator:
             self.events[timestamp] = []
         self.events[timestamp].append(event)
 
-    def _down(self, pointer: Pointer, note: SimpleNote):
+    def _last_xy(self, pointer: Pointer) -> tuple[float, float]:
+        last = self.last_pos.get(pointer.id)
+        return (last[1], last[2]) if last is not None else pointer.note.pos
+
+    def _down(self, pointer: Pointer, note: SimpleNote, pos: tuple[float, float]):
         # 复用指针前，先在其上一次事件之后释放它（alloc保证 age > 0，因此释放时间 <= now）
         if pointer.note is not None:
-            self._insert(self._release_at(pointer), TouchEvent(pointer.note.pos, TouchAction.UP, pointer.id))
+            self._insert(self._release_at(pointer), TouchEvent(self._last_xy(pointer), TouchAction.UP, pointer.id))
         self._mark_used(pointer)
         pointer.note = note
         pointer.age = 0
         pointer.sent_at = self.now
         pointer.pressed_at = self.now
-        self._insert(self.now, TouchEvent(note.pos, TouchAction.DOWN, pointer.id))
+        self._insert(self.now, TouchEvent(pos, TouchAction.DOWN, pointer.id))
+        self.last_pos[pointer.id] = (self.now, pos[0], pos[1])
+        self.tags[(pointer.id, self.now)] = (note.note_type, note.angle)
 
     def _tap(self, note: SimpleNote, blocks: BlockAreas) -> bool:
         """按下 TAP。先验证落点，合法后才取得指针，避免无效音符产生多余指针；
@@ -339,7 +374,7 @@ class PointerAllocator:
             self._skip(note, AllocFailure.POINTER_LIMIT_EXCEEDED)
             return False
         note.pos = found
-        self._down(pointer, note)
+        self._down(pointer, note, found)
         return True
 
     def _flick(self, note: SimpleNote, blocks: BlockAreas) -> bool:
@@ -359,26 +394,101 @@ class PointerAllocator:
             self._skip(note, AllocFailure.POINTER_LIMIT_EXCEEDED)
             return False
         if pointer.note is not None:
-            self._insert(self._release_at(pointer), TouchEvent(pointer.note.pos, TouchAction.UP, pointer.id))
+            self._insert(self._release_at(pointer), TouchEvent(self._last_xy(pointer), TouchAction.UP, pointer.id))
         self._mark_used(pointer)
         pointer.pressed_at = self.now
         self._insert(self.now, TouchEvent((x0, y0), TouchAction.DOWN, pointer.id))
+        self.tags[(pointer.id, self.now)] = (note.note_type, note.angle)
         for t in range(self.now + flick_step, self.now + duration + 1, flick_step):
             k = (t - self.now) / duration
             self._insert(t, TouchEvent((x0 + dx * k, y0 + dy * k), TouchAction.MOVE, pointer.id))
+        self.last_pos[pointer.id] = (self.now + duration, x0 + dx, y0 + dy)
         # 滑动结束点，供后续 check() 与 UP 使用
         note.pos = (x0 + dx, y0 + dy)
         pointer.note = note
         pointer.age = flick_start - flick_end  # 负值：滑动期间该指针不可被分配
         return True
 
-    def _drag(self, pointer: Pointer, note: SimpleNote):
-        """HOLD 的延续按压：严格跟随判定线目标点，不做噪域避让、不改位置"""
-        self._down(pointer, note)
+    def _drag(self, pointer: Pointer, note: SimpleNote, blocks: BlockAreas) -> bool:
+        """Start a DRAG only when a safe initial position exists."""
+        pos = self._drag_pos(note, blocks, None)
+        if pos is None:
+            self._skip(note, PlacementFailure.NO_VALID_POSITION)
+            return False
+        self._down(pointer, note, pos)
+        return True
+
+    def _drag_pos(self, note: SimpleNote, blocks: BlockAreas,
+                  prev: Optional[tuple[int, float, float]]) -> Optional[tuple[float, float]]:
+        """Find a safe target on the current judge-line normal."""
+        tx, ty = note.pos
+        previous = (prev[1], prev[2]) if prev is not None else None
+        nx, ny = -math.sin(note.angle), math.cos(note.angle)
+        projection = 0.0 if previous is None else (previous[0] - tx) * nx + (previous[1] - ty) * ny
+        preferred_side = -1 if projection < 0 else 1
+        max_steps = int(DRAG_MAX_RELOCATION // DRAG_SEARCH_STEP)
+        candidates = ((0, 0), *((side * distance, side)
+                      for distance in range(1, max_steps + 1)
+                      for side in (preferred_side, -preferred_side)))
+        for offset_steps, _ in candidates:
+            x = tx + offset_steps * DRAG_SEARCH_STEP * nx
+            y = ty + offset_steps * DRAG_SEARCH_STEP * ny
+            if _point_clear(blocks, self.now, x, y):
+                return x, y
+        self.drag_failures.append((self.now, note.note_type, tx, ty, -1))
+        return None
+
+    def _guard_static(self, blocks: BlockAreas):
+        """Guard only intervals that remain pressed in the final event sequence."""
+        sequences: dict[int, list[tuple[int, TouchEvent]]] = {}
+        for timestamp, events in sorted(self.events.items()):
+            for event in events:
+                sequences.setdefault(event.pointer, []).append((timestamp, event))
+        for pointer_id, sequence in sequences.items():
+            angle = 0.0
+            note_type = None
+            for index, (timestamp, event) in enumerate(sequence):
+                if event.action == TouchAction.DOWN:
+                    note_type, angle = self.tags[(pointer_id, timestamp)]
+                if event.action == TouchAction.UP:
+                    note_type = None
+                    continue
+                if note_type is None or index + 1 == len(sequence):
+                    continue
+                next_time, next_event = sequence[index + 1]
+                if note_type == Note.FLICK and timestamp < next_time and next_time - timestamp <= flick_step:
+                    continue
+                nx, ny = -math.sin(angle), math.cos(angle)
+                x, y = event.pos
+                origin_x, origin_y = event.pos
+                side_projection = (x - origin_x) * nx + (y - origin_y) * ny
+                preferred_side = -1 if side_projection < 0 else 1
+                for scan_time in range(timestamp + 1, next_time):
+                    if _point_clear(blocks, scan_time, x, y):
+                        continue
+                    hold_end = min(next_time - 1, scan_time + GUARD_HOLD_MS)
+                    candidates = _normal_candidates(origin_x, origin_y, nx, ny, preferred_side,
+                                                    DRAG_MAX_RELOCATION, DRAG_SEARCH_STEP)
+                    candidates = iter(list(candidates) + list(_normal_candidates(
+                        origin_x, origin_y, nx, ny, -preferred_side,
+                        DRAG_MAX_RELOCATION, DRAG_SEARCH_STEP))[1:])
+                    for candidate_x, candidate_y in candidates:
+                        if all(_point_clear(blocks, check_time, candidate_x, candidate_y)
+                               for check_time in range(scan_time, hold_end + 1)):
+                            x, y = candidate_x, candidate_y
+                            self._insert(scan_time, TouchEvent((x, y), TouchAction.MOVE, pointer_id))
+                            self.guard_moves += 1
+                            break
+                    else:
+                        self.guard_failures += 1
+                if next_event.action == TouchAction.UP:
+                    self.events[next_time] = [
+                        TouchEvent((x, y), item.action, item.pointer) if item is next_event else item
+                        for item in self.events[next_time]]
 
     def allocate(self, frame: Frame):
-
         # 更新pointer age
+        self.blocks = frame.blocks
         self.now = frame.timestamp
         if self.last_timestamp is not None:
             for pointer in self.pointers:
@@ -403,21 +513,24 @@ class PointerAllocator:
                 pointer.note = note
                 pointer.age = 0
                 if self.now - pointer.sent_at >= drag_step:
-                    self._insert(self.now, TouchEvent(note.pos, TouchAction.MOVE, pointer.id))
-                    pointer.sent_at = self.now
+                    pos = self._drag_pos(note, frame.blocks, self.last_pos.get(pointer.id))
+                    if pos is not None:
+                        self._insert(self.now, TouchEvent(pos, TouchAction.MOVE, pointer.id))
+                        pointer.sent_at = self.now
+                        self.last_pos[pointer.id] = (self.now, pos[0], pos[1])
                 continue
             pointer = self.alloc(note)
             if pointer is None:
                 self._skip(note, AllocFailure.POINTER_LIMIT_EXCEEDED)
                 continue
-            self._drag(pointer, note)
+            self._drag(pointer, note, frame.blocks)
         frame.unallocated[Note.DRAG - 1] = []
         self.reserved = set()
 
         # 步骤4：抬起长时间空闲的指针
         for pointer in self.pointers:
             if pointer.note is not None and pointer.age >= release_ms:
-                self._insert(self.now - pointer.age + 1, TouchEvent(pointer.note.pos, TouchAction.UP, pointer.id))
+                self._insert(self.now - pointer.age + 1, TouchEvent(self._last_xy(pointer), TouchAction.UP, pointer.id))
                 pointer.note = None
 
         self.peak_active = max(self.peak_active, sum(1 for p in self.pointers if p.note is not None))
@@ -427,12 +540,88 @@ class PointerAllocator:
         # 释放仍按住的指针，避免结束后残留按下状态
         for pointer in self.pointers:
             if pointer.note is not None:
-                self._insert(self.now - pointer.age + 1, TouchEvent(pointer.note.pos, TouchAction.UP, pointer.id))
+                self._insert(self.now - pointer.age + 1, TouchEvent(self._last_xy(pointer), TouchAction.UP, pointer.id))
                 pointer.note = None
+        if self.last_timestamp is not None:
+            self._guard_static(self.blocks)
         return self.events
 
 
-def solve(chart: Chart, stats: Optional[list] = None) -> dict[int, list[TouchEvent]]:
+DRAG_SEARCH_STEP = 8  # Candidate spacing along the judge-line normal (px)
+DRAG_MAX_RELOCATION = 800.0  # Max normal-direction offset from the judge-line target (px)
+GUARD_SCAN_STEP_MS = 2  # Static-position NF scan step between events
+GUARD_HOLD_MS = 30  # A guard move must stay clear this long
+GUARD_MAX_RELOCATION = 800.0  # Guard may move farther: holding inside NF is worse than a long hop
+
+
+def _normal_candidates(x: float, y: float, nx: float, ny: float, side: int,
+                       max_relocation: float, step: float):
+    """Yield (x, y) offsets along the normal by increasing distance; side wins ties."""
+    yield x, y
+    for i in range(1, int(max_relocation // step) + 1):
+        for s in (side, -side):
+            yield x + s * i * step * nx, y + s * i * step * ny
+
+
+def _point_clear(blocks: BlockAreas, t_ms: int, x: float, y: float) -> bool:
+    if not (0 <= x <= 1280 and 0 <= y <= 720):
+        return False
+    return not blocks.blocked(x, y, t_ms / 1000, margin_at(t_ms / 1000))
+
+
+def _segment_clear(blocks: BlockAreas, t0: int, p0: tuple[float, float],
+                   t1: int, p1: tuple[float, float]) -> bool:
+    """逐 1 ms 检查两发送点之间的线性插值路径是否穿过 NF"""
+    if t1 <= t0:
+        return _point_clear(blocks, t1, p1[0], p1[1])
+    for tt in range(t0 + 1, t1 + 1):
+        k = (tt - t0) / (t1 - t0)
+        if not _point_clear(blocks, tt, p0[0] + (p1[0] - p0[0]) * k, p0[1] + (p1[1] - p0[1]) * k):
+            return False
+    return True
+
+
+def validate_pointer_paths(blocks: BlockAreas, events: dict[int, list[TouchEvent]]) -> list[dict]:
+    """对每个指针的事件序列，在相邻事件之间按 NF_CHECK_STEP_MS 采样真实路径，
+    记录所有落入噪域的采样点（包括 DOWN 位置、MOVE 位置、UP 位置及中间插值轨迹）。
+    违规记录仅用于报告；不修改、不删除任何事件。"""
+    per_pointer: dict[int, list[tuple[int, TouchAction, tuple[float, float]]]] = {}
+    for t in sorted(events):
+        for ev in events[t]:
+            per_pointer.setdefault(ev.pointer, []).append((t, ev.action, ev.pos))
+
+    records: list[dict] = []
+    for pid, seq in per_pointer.items():
+        seq.sort(key=lambda e: e[0])
+        down_t = None
+        for i, (t, action, pos) in enumerate(seq):
+            if action == TouchAction.DOWN:
+                down_t = t
+            if action == TouchAction.UP:
+                down_t = None
+            # 事件点本身在其时刻校验
+            if blocks.blocked(pos[0], pos[1], t / 1000, margin_at(t / 1000)):
+                records.append({'pointer': pid, 'kind': action.name, 'time_ms': t,
+                                'x': pos[0], 'y': pos[1], 'segment': 'event'})
+            # 与下一事件之间的插值路径（仅对仍按住的同一指针）
+            if i + 1 < len(seq) and seq[i + 1][1] != TouchAction.DOWN and down_t is not None:
+                t2, _, pos2 = seq[i + 1]
+                if t2 <= t:
+                    continue
+
+                def path_at(tt, t0=t, p0=pos, t1=t2, p1=pos2):
+                    k = (tt - t0) / (t1 - t0)
+                    return p0[0] + (p1[0] - p0[0]) * k, p0[1] + (p1[1] - p0[1]) * k
+
+                for tt, x, y in path_nf_violations(blocks, t + NF_CHECK_STEP_MS, t2 - NF_CHECK_STEP_MS,
+                                                   path_at, NF_CHECK_STEP_MS):
+                    records.append({'pointer': pid, 'kind': 'SEGMENT', 'time_ms': tt,
+                                    'x': x, 'y': y, 'segment': f'{t}->{t2}'})
+    return records
+
+
+def solve(chart: Chart, stats: Optional[list] = None,
+          violations_out: Optional[list] = None, drag_out: Optional[list] = None) -> dict[int, list[TouchEvent]]:
     frames = Frames(chart.block_areas)
 
     print('正在统计帧...', end='')
@@ -483,4 +672,10 @@ def solve(chart: Chart, stats: Optional[list] = None) -> dict[int, list[TouchEve
     print('规划完毕.')
     if stats is not None:
         stats.extend(allocator.skipped)
-    return allocator.done()
+    events = allocator.done()
+    if drag_out is not None:
+        drag_out.extend(allocator.drag_failures)
+    violations = validate_pointer_paths(chart.block_areas, events)
+    if violations_out is not None:
+        violations_out.extend(violations)
+    return events
