@@ -3,7 +3,8 @@
 独立于 Algo3 核心算法的噪域感知时空验证模块。
 不修改任何 Algo3 源码，仅读取 Algo3 的输出事件流进行验证。
 
-条件触发：仅当谱面存在 blockAreaList 时激活，否则零开销跳过。
+真实 NF 验证仅在谱面存在 blockAreaList 时激活。
+独立的 VNF 重规划在最终设备坐标中运行。
 
 架构（9 个组件）：
   1. NFDetector       — 检测噪域是否存在及其时间线
@@ -262,11 +263,14 @@ class SpatialGraph:
 class NFMapper:
     """预计算并暴露噪域覆盖查询接口。复用 BlockAreas.blocked() 但提供更高效的批量查询。"""
 
-    def __init__(self, areas: Optional[BlockAreas]):
-        self.areas = areas or BlockAreas([])
+    def __init__(self, areas: Optional[BlockAreas], *, virtual_field: Optional[VirtualNoiseField] = None):
+        self.areas = areas if virtual_field is not None else areas or BlockAreas([])
+        self.virtual_field = virtual_field
 
     def is_covered(self, t_seconds: float, x: float, y: float, margin: Optional[float] = None) -> bool:
         """(x, y) 在 t 时刻是否被噪域覆盖（含边距）"""
+        if self.virtual_field is not None:
+            return self.virtual_field.is_covered(t_seconds, x, y, margin)
         if self.areas is None:
             return False
         if margin is None:
@@ -294,6 +298,39 @@ class NFMapper:
             'block_count': sum(len(v) for v in self.areas.add.values()),
             'sample_coverage': covered_count / len(sample_points),
         }
+
+
+class VirtualNoiseField:
+    """独立于谱面真实 NF 的最终坐标系上下虚拟 Block Area。
+
+    顶部区域为 0 <= y < top_px，底部区域为 height - bottom_px < y < height。
+    两个区域各占设备最终物理像素，默认各 85px；为 0 表示该侧不生效。
+    """
+
+    def __init__(self, width: float, height: float,
+                 top_px: float = 85.0, bottom_px: float = 85.0):
+        self.width = width
+        self.height = height
+        self.top_px = min(max(top_px, 0.0), height)
+        self.bottom_px = min(max(bottom_px, 0.0), height)
+
+    @property
+    def safe_top(self) -> int:
+        """顶部虚拟区下方第一条可用触控像素。"""
+        return math.ceil(self.top_px)
+
+    @property
+    def safe_bottom(self) -> int:
+        """底部虚拟区上方最后一条可用触控像素。"""
+        return min(math.floor(self.height - self.bottom_px), math.ceil(self.height) - 1)
+
+    def is_covered(self, _t_seconds: float, x: float, y: float, margin: Optional[float] = None) -> bool:
+        margin = 0.0 if margin is None else max(0.0, margin)
+        if not 0 <= x < self.width:
+            return False
+        if self.top_px and 0 <= y < min(self.height, self.top_px + margin):
+            return True
+        return bool(self.bottom_px) and self.height - self.bottom_px - margin < y < self.height
 
 
 # ============================================================================
@@ -742,6 +779,74 @@ class PathReplanner:
         self.chart = chart
         self.block_areas = block_areas
         self.nf_mapper = NFMapper(block_areas)  # 用于重规划后的 NF 检查
+
+    @staticmethod
+    def replan_event_paths(events: dict[int, list[TouchEvent]],
+                           field: VirtualNoiseField) -> dict[int, list[TouchEvent]]:
+        """保留原始事件的时间、动作与顺序，在设备像素中重规划按压路径。"""
+        if not events or not (field.top_px or field.bottom_px):
+            return events
+        clear_top, clear_bottom = field.safe_top, field.safe_bottom
+        if clear_top > clear_bottom:
+            raise ValueError('屏幕高度不足，VNF 上下区域之间没有可用的触控像素')
+
+        active: dict[int, list[tuple[int, int, TouchEvent]]] = {}
+        rewritten = {timestamp: batch.copy() for timestamp, batch in events.items()}
+        for timestamp, batch in sorted(events.items()):
+            for index, event in enumerate(batch):
+                pointer = event.pointer
+                if event.action == TouchAction.DOWN:
+                    if pointer in active:
+                        PathReplanner._rewrite_gesture(active[pointer], rewritten, clear_top, clear_bottom)
+                    active[pointer] = []
+                if pointer not in active:
+                    continue
+                active[pointer].append((timestamp, index, event))
+                if event.action == TouchAction.UP:
+                    PathReplanner._rewrite_gesture(active.pop(pointer), rewritten, clear_top, clear_bottom)
+        for gesture in active.values():
+            PathReplanner._rewrite_gesture(gesture, rewritten, clear_top, clear_bottom)
+        return rewritten
+
+    @staticmethod
+    def _rewrite_gesture(gesture: list[tuple[int, int, TouchEvent]],
+                         rewritten: dict[int, list[TouchEvent]],
+                         clear_top: int, clear_bottom: int) -> None:
+        low = min(event.pos[1] for _, _, event in gesture)
+        high = max(event.pos[1] for _, _, event in gesture)
+        # Algo3 可生成超出屏幕的轨迹点，屏幕外一侧同样视为侵入该侧的虚拟区。
+        hit_top = low < clear_top
+        hit_bottom = high > clear_bottom
+        if not (hit_top or hit_bottom):
+            return
+        span = high - low
+        band = clear_bottom - clear_top
+        if span <= band:
+            # 两侧都能容纳时取位移更小的一侧平移，保持整段形状不变。
+            scale = 1.0
+            delta = clear_top - low
+            if abs(clear_bottom - high) < abs(delta):
+                delta = clear_bottom - high
+            anchor = low + delta
+        else:
+            # 空间不足时统一压缩纵向位移，保留路径方向且不逐点跳边。
+            scale = band / span
+            anchor = clear_top if hit_top else clear_bottom - span * scale
+        previous: tuple[int, tuple[int, int]] | None = None
+        for timestamp, index, event in gesture:
+            x, y = event.pos
+            pos = (x, min(clear_bottom, max(clear_top, round(anchor + (y - low) * scale))))
+            if previous is not None:
+                start, start_pos = previous
+                if timestamp == start:
+                    pos = start_pos
+                elif pos != start_pos:
+                    for point_t in range(start + 8, timestamp, 8):
+                        ratio = (point_t - start) / (timestamp - start)
+                        point = tuple(round(a + (b - a) * ratio) for a, b in zip(start_pos, pos))
+                        rewritten.setdefault(point_t, []).append(TouchEvent(point, TouchAction.MOVE, event.pointer))
+            rewritten[timestamp][index] = event._replace(pos=pos)
+            previous = timestamp, pos
 
     def attempt_fix(self, task: VerificationTask, violation: Violation) -> Optional[VerificationTask]:
         """尝试修复单个违规任务。成功返回新任务，失败返回 None。"""

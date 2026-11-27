@@ -16,6 +16,7 @@ from chart import Chart
 from control import DeviceController
 from extract import AssetsManager, Texture2D, TextAsset
 from solve import load_from_json, export_to_json
+from algo.verify_nf import PathReplanner, VirtualNoiseField
 
 
 def clear_answer_cache(chart_path: str):
@@ -104,10 +105,11 @@ _performance = PerformanceDiagnostics()
 
 
 class TouchSender:
-    '''后台线程按计划时间发送触控包，避免 Tk 主线程的刷新开销造成时序漂移；队列积压时丢弃 MOVE'''
+    '''后台线程按计划时间发送触控包，避免 Tk 主线程的刷新开销造成时序漂移。'''
 
-    def __init__(self, ctl: DeviceController, clock):
+    def __init__(self, ctl: DeviceController, clock, *, preserve_moves: bool = False):
         self.ctl = ctl
+        self.preserve_moves = preserve_moves
         self.clock = clock  # 返回当前计划起点(perf_counter 秒)的可调用对象，微调延时后立即生效
         self.queue: queue.Queue = queue.Queue()
         self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -140,7 +142,7 @@ class TouchSender:
             wait = self.clock() + ms / 1000 - time.perf_counter()
             if wait > 0:
                 time.sleep(wait)
-            elif wait < -0.05:  # 已经晚了 50ms 以上，丢弃 MOVE，只补发按住/抬起
+            elif wait < -0.05 and not self.preserve_moves:  # VNF 路径依赖中间 MOVE
                 kept = [e for e in events if e.action.name != 'MOVE']
                 self.dropped += len(events) - len(kept)
                 events = kept
@@ -338,6 +340,9 @@ class App(ttk.Frame):
         self.mirror = BooleanVar()
         self.mirror_button = ttk.Checkbutton(master,text="镜像模式(不写入缓存)",variable=self.mirror)
         self.mirror_button.pack(anchor='center',expand=1)
+        self.ignore_vnf = BooleanVar(value=False)
+        self.ignore_vnf_button = ttk.Checkbutton(master, text="忽略 VNF", variable=self.ignore_vnf)
+        self.ignore_vnf_button.pack(anchor='center', expand=1)
         self.go = ttk.Button(text='开始!', command=self.run)
         self.go.pack(anchor='center', expand=1)
 #
@@ -481,15 +486,20 @@ class App(ttk.Frame):
             xoffset = (device_size[0] - width) // 2
             yoffset = (device_size[1] - height) // 2
             scale_factor = height / 720
+            mirror = self.mirror.get()
             for evs in ans.values():
                 for i in range(len(evs)):
                     ev = evs[i]
                     x, y = ev.pos
                     x = xoffset + round(x * scale_factor)
-                    if self.mirror == True:
+                    if mirror:
                         x = device_size[0] - x
                     y = yoffset + round(y * scale_factor)
                     evs[i] = ev._replace(pos=(x, y))
+
+            use_vnf = algo_method in ('algo3', 'algo3beta1') and not self.ignore_vnf.get()
+            if use_vnf:
+                ans = PathReplanner.replan_event_paths(ans, VirtualNoiseField(*device_size))
 
             ans_iter = iter(sorted(ans.items()))
             run_id = time.strftime('%Y%m%d-%H%M%S')
@@ -536,7 +546,7 @@ class App(ttk.Frame):
                 begin = False
                 self.running = True
 
-                sender = TouchSender(ctl, lambda: clock_ref['start'])
+                sender = TouchSender(ctl, lambda: clock_ref['start'], preserve_moves=use_vnf)
                 sender.start()
 
                 ce_ms, ces = next(ans_iter)
@@ -619,7 +629,7 @@ class App(ttk.Frame):
                     clock_ref['start'] = time.perf_counter() - (time.time() - self.start_time)
                     self.start_timer()
 
-                    sender = TouchSender(ctl, lambda: clock_ref['start'])
+                    sender = TouchSender(ctl, lambda: clock_ref['start'], preserve_moves=use_vnf)
                     sender.start()
 
                     def incremented(event):

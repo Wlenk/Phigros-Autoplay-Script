@@ -33,7 +33,7 @@ from algo.verify_nf import (
     TaskType, VerificationTask, TaskMapper,
     ViolationType, Violation,
     SpatialVerifier, VerificationReport,
-    PathReplanner,
+    PathReplanner, VirtualNoiseField,
     verify_algo3_output,
     flick_step, flick_end, flick_start, flick_scale_factor,
     MIN_DIST, MAX_RELOCATION_DISTANCE, release_ms,
@@ -1336,6 +1336,190 @@ class TestEndToEndIntegration(unittest.TestCase):
 
                             # SpatialGraph should be called with cell_size=16.0
                             mock_sg.assert_called()
+
+
+class TestVirtualNoiseField(unittest.TestCase):
+    def test_dual_region_boundaries_and_real_mapper_are_independent(self):
+        field = VirtualNoiseField(1280, 720)
+        real = NFMapper(BlockAreas([_make_block_area(1.0, 2.0, SCREEN_W / 2, 360.0, 200.0, 100.0)]))
+        virtual = NFMapper(None, virtual_field=field)
+        self.assertEqual((field.top_px, field.bottom_px), (85.0, 85.0))
+        self.assertEqual((field.safe_top, field.safe_bottom), (85, 635))
+        # 顶部保护 0 <= y < 85，底部保护 635 < y < 720
+        self.assertFalse(virtual.is_covered(0, 1279, -1))
+        self.assertTrue(virtual.is_covered(0, 1279, 0))
+        self.assertTrue(virtual.is_covered(0, 1279, 84))
+        self.assertFalse(virtual.is_covered(0, 1279, 85))
+        self.assertFalse(virtual.is_covered(0, 1279, 635))
+        self.assertTrue(virtual.is_covered(0, 1279, 636))
+        self.assertTrue(virtual.is_covered(0, 1279, 719))
+        self.assertFalse(virtual.is_covered(0, 1279, 720))
+        # x 越界不属于虚拟区
+        self.assertFalse(virtual.is_covered(0, 1280, 84))
+        self.assertFalse(virtual.is_covered(0, 1280, 719))
+        # 单侧关闭时另一侧照常生效
+        top_only = NFMapper(None, virtual_field=VirtualNoiseField(1280, 720, bottom_px=0))
+        self.assertTrue(top_only.is_covered(0, 640, 0))
+        self.assertFalse(top_only.is_covered(0, 640, 719))
+        bottom_only = NFMapper(None, virtual_field=VirtualNoiseField(1280, 720, top_px=0))
+        self.assertFalse(bottom_only.is_covered(0, 640, 0))
+        self.assertTrue(bottom_only.is_covered(0, 640, 719))
+        # 真实 NF 只由 BlockAreas 决定，虚拟区不参与
+        self.assertTrue(real.is_covered(1.5, 640, 360))
+        self.assertTrue(real.is_covered(1.5, 640, 300))
+        self.assertFalse(real.is_covered(1.5, 640, 84))
+        self.assertFalse(real.is_covered(1.5, 640, 700))
+        self.assertFalse(virtual.is_covered(1.5, 640, 360))
+        self.assertFalse(virtual.is_covered(1.5, 640, 300))
+
+    def test_static_tap_and_hold_in_both_regions_preserve_timing_and_pointers(self):
+        down, move, up = TouchAction.DOWN, TouchAction.MOVE, TouchAction.UP
+        events = {
+            0: [_make_touch(50, 84, down), _make_touch(300, 719, down, 2)],
+            32: [_make_touch(50, 84, up), _make_touch(100, 85, down),
+                 _make_touch(300, 719, up, 2), _make_touch(400, 636, down, 3)],
+            80: [_make_touch(100, 85, up), _make_touch(200, 10, down, 1),
+                 _make_touch(400, 636, up, 3), _make_touch(500, 300, down, 4)],
+            104: [_make_touch(200, 10, move, 1), _make_touch(500, 300, up, 4)],
+            160: [_make_touch(200, 10, up, 1)],
+        }
+        result = PathReplanner.replan_event_paths(events, VirtualNoiseField(1280, 720))
+        shifted = {84: 85, 719: 635, 85: 85, 636: 635, 10: 85, 300: 300}
+        expected = {t: [e._replace(pos=(e.pos[0], shifted[e.pos[1]])) for e in batch]
+                    for t, batch in events.items()}
+        self.assertEqual(result, expected)
+        self.assertEqual(events[0][0].pos, (50, 84))
+        self.assertEqual(set(result), set(events))
+
+    def test_flick_and_drag_leave_both_regions_and_interpolate_affected_gestures(self):
+        down, move, up = TouchAction.DOWN, TouchAction.MOVE, TouchAction.UP
+        events = {
+            0: [_make_touch(100, 20, down), _make_touch(300, 300, down, 2),
+                _make_touch(200, 600, down, 3)],
+            24: [_make_touch(124, 50, move), _make_touch(310, 320, move, 2),
+                 _make_touch(210, 640, move, 3)],
+            32: [_make_touch(132, 60, move)],
+            40: [_make_touch(132, 60, up), _make_touch(310, 320, up, 2),
+                 _make_touch(210, 660, up, 3)],
+        }
+        result = PathReplanner.replan_event_paths(events, VirtualNoiseField(1280, 720))
+        self.assertEqual(set(result) - set(events), {8, 16})
+        self.assertEqual(set(result), set(events) | {8, 16})
+        # 顶部手势整体下移 65px，底部手势整体上移 25px，方向与时长不变
+        self.assertEqual(result[8], [_make_touch(108, 95, move), _make_touch(203, 588, move, 3)])
+        self.assertEqual(result[16], [_make_touch(116, 105, move), _make_touch(207, 602, move, 3)])
+        self.assertEqual([result[t][0].pos for t in (0, 24, 32, 40)],
+                         [(100, 85), (124, 115), (132, 125), (132, 125)])
+        self.assertEqual([e.pos for e in result[24] if e.pointer == 3], [(210, 615)])
+        self.assertEqual([e.pos for e in result[32] if e.pointer == 3], [(210, 625)])
+        self.assertEqual([e.pos for e in result[40] if e.pointer == 3], [(210, 635)])
+        self.assertEqual(result[32], [_make_touch(132, 125, move), _make_touch(210, 625, move, 3)])
+        # 安全带内的手势、以及所有 Pointer 身份与事件顺序保持不变
+        for t in (0, 24, 40):
+            self.assertEqual([(e.action, e.pointer) for e in result[t]],
+                             [(e.action, e.pointer) for e in events[t]])
+        for t, batch in events.items():
+            self.assertEqual([e for e in result[t] if e.pointer == 2],
+                             [e for e in batch if e.pointer == 2])
+        self.assertTrue(all(85 <= e.pos[1] <= 635 for batch in result.values() for e in batch))
+
+    def test_short_screen_compresses_into_safe_band_and_same_millisecond_does_not_jump(self):
+        down, move, up = TouchAction.DOWN, TouchAction.MOVE, TouchAction.UP
+        field = VirtualNoiseField(400, 300)
+        self.assertEqual((field.safe_top, field.safe_bottom), (85, 215))
+        events = {0: [_make_touch(50, 299, down)],
+                  16: [_make_touch(66, -1, move), _make_touch(72, 299, up)]}
+        result = PathReplanner.replan_event_paths(events, field)
+        self.assertEqual(result[0][0].pos, (50, 215))
+        self.assertEqual(result[8][0].pos, (58, 150))
+        self.assertEqual([e.pos for e in result[16]], [(66, 85), (66, 85)])
+
+    def test_screen_without_safe_band_raises_and_empty_field_is_bypassed(self):
+        field = VirtualNoiseField(400, 160)
+        self.assertGreater(field.safe_top, field.safe_bottom)
+        with self.assertRaises(ValueError):
+            PathReplanner.replan_event_paths({0: [_make_touch(50, 10, TouchAction.DOWN)]}, field)
+        events = {0: [_make_touch(50, 5, TouchAction.DOWN)]}
+        self.assertIs(PathReplanner.replan_event_paths(events, VirtualNoiseField(1280, 720, 0, 0)),
+                      events)
+
+    def test_playback_sends_replanned_packets_or_bypasses_vnf(self):
+        import contextlib
+        import io
+        import struct
+        from unittest.mock import mock_open
+
+        import main
+        from control import DeviceController, TOUCH_FMT
+
+        for sync_mode, ignore_vnf, mirror in ((0, False, False), (1, False, True), (1, True, True)):
+            with self.subTest(sync_mode=sync_mode, ignore_vnf=ignore_vnf, mirror=mirror), contextlib.ExitStack() as stack:
+                app = MagicMock()
+                app.algo.get.return_value = 'algo3'
+                app.ignore_vnf.get.return_value = ignore_vnf
+                app.mirror.get.return_value = mirror
+                app.sync_mode.get.return_value = sync_mode
+                app.delay.get.return_value = 0
+                app.go = {'command': None, 'text': ''}
+                controller = DeviceController.__new__(DeviceController)
+                controller.device_size = (2560, 1440)
+                controller.control_socket = MagicMock()
+                controller.close = MagicMock()
+                controller.tap = MagicMock()
+                down, move, up = TouchAction.DOWN, TouchAction.MOVE, TouchAction.UP
+                events = {10: [_make_touch(30, 20, down, 7), _make_touch(90, 60, down, 8),
+                               _make_touch(70, 700, down, 9)],
+                          34: [_make_touch(54, 80, move, 7)],
+                          42: [_make_touch(54, 80, up, 7), _make_touch(90, 60, up, 8),
+                               _make_touch(70, 700, up, 9)]}
+                stack.enter_context(patch('builtins.open', mock_open(read_data='{}')))
+                stack.enter_context(patch.object(main, 'clear_answer_cache'))
+                stack.enter_context(patch.object(main.Chart, 'from_dict'))
+                stack.enter_context(patch('algo.algo3.solve', return_value=events))
+                stack.enter_context(patch.object(main, 'DeviceController', return_value=controller))
+                stack.enter_context(patch.object(main, 'DoubleVar'))
+                stack.enter_context(patch.object(main.time, 'sleep'))
+                stack.enter_context(patch.object(main, '_log'))
+                performance = stack.enter_context(patch.object(main, '_performance'))
+                field = stack.enter_context(patch.object(main, 'VirtualNoiseField', wraps=VirtualNoiseField))
+                replan = stack.enter_context(patch.object(PathReplanner, 'replan_event_paths',
+                                                         wraps=PathReplanner.replan_event_paths))
+                sender_class = main.TouchSender
+                sender = sender_class(controller, lambda: main.time.perf_counter() - 1,
+                                      preserve_moves=not ignore_vnf)
+                sender.start = MagicMock()
+                sender_factory = stack.enter_context(patch.object(main, 'TouchSender', return_value=sender))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+                main.App.run(app)
+                if sync_mode == 1:
+                    app.go['command']()
+                sender_factory.assert_called_once()
+                self.assertEqual(sender_factory.call_args.kwargs, {'preserve_moves': not ignore_vnf})
+                self.assertEqual(field.call_count, int(not ignore_vnf))
+                self.assertEqual(replan.call_count, int(not ignore_vnf))
+                submitted = [call.kwargs['ms'] for call in performance.record.call_args_list
+                             if call.args == ('submit',)]
+                self.assertEqual(submitted, [10, 34, 42] if ignore_vnf else [10, 18, 26, 34, 42])
+
+                # Consume the actual queue with a late clock for VNF and an on-time clock for bypass.
+                if ignore_vnf:
+                    sender.clock = lambda: main.time.perf_counter()
+                sender.running = True
+                sender.queue.put(None)
+                sender._loop()
+                packets = [struct.unpack(TOUCH_FMT, call.args[0])[1:7]
+                           for call in controller.control_socket.sendall.call_args_list]
+                if ignore_vnf:
+                    positions = [(down, 7, 60, 40), (down, 8, 180, 120), (down, 9, 140, 1400),
+                                 (move, 7, 108, 160), (up, 7, 108, 160), (up, 8, 180, 120),
+                                 (up, 9, 140, 1400)]
+                else:
+                    positions = [(down, 7, 60, 85), (down, 8, 180, 120), (down, 9, 140, 1355),
+                                 (move, 7, 76, 125), (move, 7, 92, 165), (move, 7, 108, 205),
+                                 (up, 7, 108, 205), (up, 8, 180, 120), (up, 9, 140, 1355)]
+                self.assertEqual(packets, [(action.value, pointer, 2560 - x if mirror else x, y, 2560, 1440)
+                                           for action, pointer, x, y in positions])
 
 
 if __name__ == '__main__':
