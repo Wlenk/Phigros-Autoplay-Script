@@ -1,0 +1,112 @@
+{
+  "exported_at": "2026-11-14T12:23:10.908537+00:00",
+  "total_sessions": 2,
+  "sessions": [
+    {
+      "session_id": "session_20261113_131324",
+      "created_at": "2026-11-14T12:19:06.613597+00:00",
+      "description": "13112603",
+      "device_name": "emulator-5554",
+      "device_info": {
+        "serial": "emulator-5554",
+        "model": "Android SDK built for arm64",
+        "android_version": "17",
+        "errors": []
+      },
+      "pid_filter": "",
+      "notes": "",
+      "manual_marks": [
+        {
+          "id": "manual_1",
+          "notes": "",
+          "timestamp": "2026-11-13T04:13:33.306391+00:00",
+          "type": "Game Start",
+          "session_id": "session_20261113_131324"
+        },
+        {
+          "id": "manual_2",
+          "notes": "",
+          "timestamp": "2026-11-13T04:13:48.174800+00:00",
+          "type": "Song Select",
+          "session_id": "session_20261113_131324"
+        },
+        {
+          "id": "manual_3",
+          "notes": "",
+          "timestamp": "2026-11-13T04:13:57.608381+00:00",
+          "type": "Song Select",
+          "session_id": "session_20261113_131324"
+        },
+        {
+          "id": "manual_4",
+          "notes": "",
+          "timestamp": "2026-11-13T04:14:01.821734+00:00",
+          "type": "Song Select",
+          "session_id": "session_20261113_131324"
+        }
+      ],
+      "parsed_event_count": 0,
+      "manual_mark_count": 4
+    },
+    {
+      "session_id": "session_20261114_211923",
+      "created_at": "2026-11-14T12:19:23.858193+00:00",
+      "description": "14112601",
+      "device_name": "emulator-5554",
+      "device_info": {
+        "serial": "emulator-5554",
+        "model": "Android SDK built for arm64",
+        "android_version": "17",
+        "errors": []
+      },
+      "pid_filter": "",
+      "notes": "",
+      "manual_marks": [
+        {
+          "id": "manual_f929236a1cb948859e8d1844090e23b3",
+          "notes": "",
+          "timestamp": "2026-11-14T12:19:41.851358+00:00",
+          "type": "Game Start",
+          "session_id": "session_20261114_211923"
+        },
+        {
+          "id": "manual_f3f762676a09475bb13811660e795b0e",
+          "notes": "",
+          "timestamp": "2026-11-14T12:20:05.772488+00:00",
+          "type": "PREVIEW_PLAYING",
+          "session_id": "session_20261114_211923"
+        },
+        {
+          "id": "manual_761f3c9a80f04e359e43d3b2a93228ca",
+          "notes": "",
+          "timestamp": "2026-11-14T12:20:24.275281+00:00",
+          "type": "START_TRIGGER",
+          "session_id": "session_20261114_211923"
+        },
+        {
+          "id": "manual_46cda2fba1c74ce187785d6290f88906",
+          "notes": "",
+          "timestamp": "2026-11-14T12:20:32.284097+00:00",
+          "type": "FIRST_AUDIO_PEAK",
+          "session_id": "session_20261114_211923"
+        },
+        {
+          "id": "manual_f037289608384c4b836d3626f79ad2ad",
+          "notes": "",
+          "timestamp": "2026-11-14T12:22:31.867098+00:00",
+          "type": "Play End",
+          "session_id": "session_20261114_211923"
+        },
+        {
+          "id": "manual_ffa49d7ca7ed49298154f41853028034",
+          "notes": "",
+          "timestamp": "2026-11-14T12:22:39.036187+00:00",
+          "type": "Score Screen",
+          "session_id": "session_20261114_211923"
+        }
+      ],
+      "parsed_event_count": 27270,
+      "manual_mark_count": 6
+    }
+  ]
+}
