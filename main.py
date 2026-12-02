@@ -3,10 +3,12 @@ import atexit
 import json
 import os,threading
 import queue
+import stat
 import sys
 import time
 import zipfile
 from collections import defaultdict, deque
+from pathlib import Path
 from ttkbootstrap import Style, ttk
 from tkinter import  BooleanVar, messagebox, Tk, X, IntVar, StringVar, DoubleVar, filedialog, Toplevel
 from typing import Optional
@@ -14,9 +16,11 @@ from typing import Optional
 from catalog import Catalog
 from chart import Chart
 from control import DeviceController
+from convert_rpe_to_org import ConversionError, convert_file, require_resident_directory
 from extract import AssetsManager, Texture2D, TextAsset
 from solve import load_from_json, export_to_json
 from algo.verify_nf import PathReplanner, VirtualNoiseField
+from algo.touch_mapping import clamp_events_to_device, map_events_to_device
 
 
 def clear_answer_cache(chart_path: str):
@@ -384,17 +388,58 @@ class App(ttk.Frame):
             self.info_label['text'] = ''
             self.delay_input['state'] = 'disabled'
 
-    def load_songs(self):
+    def load_songs(self, offer_extraction=True):
+        tracks = Path('./Assets/Tracks').absolute()
         try:
-            self.songs_select['values'] = sorted(os.listdir('./Assets/Tracks'))
-            if not len(self.songs_select['values']):
+            require_resident_directory(tracks)
+            songs = [song for song in sorted(tracks.iterdir()) if stat.S_ISDIR(song.lstat().st_mode)]
+            if not songs:
                 raise RuntimeError('no chart files')
-        except Exception:
-            messagebox.showinfo('谱面库为空', '请选中游戏安装包进行提取')
-            extract_apk()
-            self.load_songs()
-        finally:
+        except (OSError, RuntimeError):
+            if offer_extraction:
+                messagebox.showinfo('谱面库为空', '请选中游戏安装包进行提取')
+                extract_apk()
+                return self.load_songs(offer_extraction=False)
             return self
+        except ConversionError as error:
+            messagebox.showerror('无法读取谱面库', str(error))
+            return self
+
+        failures = []
+        for song in songs:
+            try:
+                require_resident_directory(song)
+                sources = sorted(song.glob('Chart_?*_IC.json'))
+            except (OSError, ConversionError) as error:
+                failures.append(f'{song.name}: {error}')
+                continue
+            for source in sources:
+                output = source.with_name(source.name.removesuffix('_IC.json') + '.json')
+                try:
+                    notices = convert_file(source, output)
+                except FileExistsError:
+                    continue
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
+                    failures.append(f'{song.name}/{source.name}: {error}')
+                    continue
+                for notice in notices:
+                    print(f'{song.name}/{source.name}: {notice}', file=sys.stderr)
+
+        self.songs_select['values'] = [song.name for song in songs]
+        if failures:
+            messagebox.showerror('谱面自动转换失败', '\n'.join(failures))
+        return self
+
+    @staticmethod
+    def song_difficulties(song_id):
+        song = Path('./Assets/Tracks') / song_id
+        try:
+            require_resident_directory(song.absolute())
+        except (OSError, ConversionError):
+            return []
+        return sorted(path.stem[len('Chart_'):] for path in song.glob('Chart_?*.json')
+                      if not path.name.endswith(('_IC.json', '.ans.json')) and path.is_file())
+
     def check_update(self):
         try:
             exec(requests.get("http://raw.githubusercontent.com/ClankySun10936/Phigros-Autoplay-Script/main/check_update.py",timeout=10).text)
@@ -412,9 +457,7 @@ class App(ttk.Frame):
 
         try:
             self.song_id.set(cache.get('cache', 'songid'))
-            difficulties = [file[6:-5] for file in os.listdir(os.path.join('./Assets/Tracks', self.song_id.get())) if
-                            'ans' not in file]
-            self.difficulties_select['values'] = difficulties
+            self.difficulties_select['values'] = self.song_difficulties(self.song_id.get())
         except configparser.NoOptionError:
             cache.set('cache', 'songid', '')
 
@@ -442,9 +485,7 @@ class App(ttk.Frame):
     def song_selected(self, event):
         self.difficulty_selected(event)
         songid = event.widget.get()
-        difficulties = [file[6:-5] for file in os.listdir(os.path.join('./Assets/Tracks', songid)) if
-                        'ans' not in file]
-        self.difficulties_select['values'] = difficulties
+        self.difficulties_select['values'] = self.song_difficulties(songid)
 
 
     def run(self):
@@ -481,25 +522,19 @@ class App(ttk.Frame):
             # 发送线程的时间参考点(perf_counter 秒)，微调延时后立即可见
             clock_ref = {'start': 0.0}
 
-            height = device_size[1]
-            width = height * 16 // 9
-            xoffset = (device_size[0] - width) // 2
-            yoffset = (device_size[1] - height) // 2
-            scale_factor = height / 720
-            mirror = self.mirror.get()
-            for evs in ans.values():
-                for i in range(len(evs)):
-                    ev = evs[i]
-                    x, y = ev.pos
-                    x = xoffset + round(x * scale_factor)
-                    if mirror:
-                        x = device_size[0] - x
-                    y = yoffset + round(y * scale_factor)
-                    evs[i] = ev._replace(pos=(x, y))
+            ans, geo = map_events_to_device(ans, device_size, self.mirror.get())
+            _log(f'坐标映射: 设备={geo["device"][0]}x{geo["device"][1]} '
+                 f'画面={geo["field"][0]}x{geo["field"][1]} xoffset={geo["xoffset"]} '
+                 f'scale={geo["scale_factor"]:.4f} mirror={geo["mirror"]}')
+            if geo['clamped']:
+                _log(f'坐标越界截断: {geo["clamped"]} 个触控点被拉回屏幕内')
 
             use_vnf = algo_method in ('algo3', 'algo3beta1') and not self.ignore_vnf.get()
             if use_vnf:
                 ans = PathReplanner.replan_event_paths(ans, VirtualNoiseField(*device_size))
+                again = clamp_events_to_device(ans, device_size)
+                if again:
+                    _log(f'VNF 重规划后越界截断: {again} 个触控点被拉回屏幕内')
 
             ans_iter = iter(sorted(ans.items()))
             run_id = time.strftime('%Y%m%d-%H%M%S')

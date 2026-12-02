@@ -1,11 +1,13 @@
 import argparse
 import json
 import math
+import os
 import sys
 from bisect import bisect_right
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from convert_ds_at_to_rpe import NOTE_TYPES, NOTE_X_SCALE, SPEED_SCALE, local_source
 
@@ -331,22 +333,35 @@ def convert(chart):
                 judgeLineList=lines), ir.notices
 
 
+def require_resident_directory(directory):
+    for entry in (*reversed(directory.parents), directory):
+        info = entry.lstat()
+        require(not entry.is_symlink() and not entry.name.endswith('.icloud')
+                and not (getattr(info, 'st_flags', 0) & 0x40000000), str(entry), 'not a resident directory')
+
+
+def convert_file(source, output):
+    output = output.absolute()
+    require('..' not in output.parts and not output.name.endswith('.icloud'), str(output), 'invalid output path')
+    require_resident_directory(output.parent)
+    if os.path.lexists(output):
+        raise FileExistsError(output)
+    chart, notices = convert(json.loads(local_source(source.absolute())))
+    payload = json.dumps(chart, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    with TemporaryDirectory(dir=output.parent) as directory:
+        staged = Path(directory) / output.name
+        staged.write_text(payload + '\n', encoding='utf-8')
+        os.link(staged, output)
+    return notices
+
+
 def main():
     parser = argparse.ArgumentParser(description='Convert a resident RPE 160 chart to ORG v3.')
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     try:
-        chart, notices = convert(json.loads(local_source(args.source.absolute())))
-        payload = json.dumps(chart, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-        output = args.output.absolute()
-        for entry in reversed(output.parents):
-            info = entry.lstat()
-            require(not entry.is_symlink() and not entry.name.endswith('.icloud')
-                    and not (getattr(info, 'st_flags', 0) & 0x40000000), str(entry), 'not a resident directory')
-        require('..' not in output.parts and not output.name.endswith('.icloud'), str(output), 'invalid output path')
-        with output.open('x', encoding='utf-8') as stream:
-            stream.write(payload + '\n')
+        notices = convert_file(args.source, args.output)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
         parser.exit(2, f'{type(error).__name__}: {error}\n')
     for notice in notices:

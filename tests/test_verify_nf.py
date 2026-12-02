@@ -37,6 +37,7 @@ from algo.verify_nf import (
     verify_algo3_output,
     flick_step, flick_end, flick_start, flick_scale_factor,
     MIN_DIST, MAX_RELOCATION_DISTANCE, release_ms,
+    TaskMapper as NFTaskMapper,
 )
 from block_area import BlockArea, BlockAreas, SCREEN_W, SCREEN_H
 
@@ -876,10 +877,8 @@ class TestPathReplannerClosedLoopVerification(unittest.TestCase):
 
     def test_replan_tap_still_in_nf_rejected(self):
         """TAP replanning: if new position is still in NF, reject it."""
-        # Create NF covering entire screen center region
-        blocks = _make_nf_block_areas(
-            [(0.0, 5.0)], cx=640, hw=600, hh=400  # Large NF covering most of screen
-        )
+        # Cover the full screen so every search candidate remains invalid.
+        blocks = _make_nf_block_areas([(0.0, 5.0)], cx=640, hw=SCREEN_W, hh=SCREEN_H)
         chart_mock = MagicMock()
         planner = PathReplanner(chart_mock, blocks)
 
@@ -904,8 +903,7 @@ class TestPathReplannerClosedLoopVerification(unittest.TestCase):
             reason='test',
         )
 
-        # search_point with empty blocks would return original position,
-        # but our NF covers everything, so re-verification should fail
+        # The NF spans the screen, so no candidate can pass closed-loop verification.
         result = planner.attempt_fix(task, viol)
         # Should be None because any found position will still be in NF
         self.assertIsNone(result)
@@ -1089,7 +1087,60 @@ class TestHoldDragNFSeverity(unittest.TestCase):
 
 
 class TestTaskMapperDecoupling(unittest.TestCase):
+    def test_pointer_reuse_keeps_event_indexes_and_note_association(self):
+        pos_calc = PositionCalculator()
+        pos_calc.process_all([
+            VerificationFrame(1000, [_make_touch(100, 200, TouchAction.DOWN, 0),
+                                     _make_touch(100, 200, TouchAction.UP, 0),
+                                     _make_touch(300, 400, TouchAction.DOWN, 0)]),
+        ])
+        chart = MagicMock()
+        mapper = NFTaskMapper(chart, pos_calc)
+        mapper._identify_note_at = MagicMock(side_effect=[
+            {'note_type': 1, 'note_id': 11, 'angle': 0.0, 'line': None},
+            {'note_type': 1, 'note_id': 12, 'angle': 0.0, 'line': None},
+        ])
+        mapper.tasks.clear()
+        mapper._build_tasks()
+        self.assertEqual([task.note_id for task in mapper.tasks], [11, 12])
+        self.assertEqual([task.event_index for task in mapper.tasks], [0, 2])
+
     """【P3】TaskMapper 解耦 — 支持预构建任务"""
+
+    def test_replanned_coordinate_is_applied_to_source_down_event(self):
+        events_map = {1000: [_make_touch(640, 300, TouchAction.DOWN, 0)]}
+        blocks = _make_nf_block_areas([(0.0, 5.0)], cx=640, hw=320, hh=300)
+        chart = MagicMock(block_areas=blocks, judge_lines=[])
+        task = VerificationTask(TaskType.TAP_PRESS, 1000, 0, 1, 9, (640, 300), 0.0, None,
+                                event_timestamp_ms=1000, event_index=0)
+        fixed = VerificationTask(TaskType.TAP_PRESS, 1000, 0, 1, 9, (1000, 300), 0.0, None)
+        with patch('algo.verify_nf.PathReplanner.replan_violations', return_value={0: fixed}):
+            report = verify_algo3_output(events_map, chart, tasks=[task])
+        self.assertEqual(events_map[1000][0].pos, (1000, 300))
+        self.assertEqual(report.total_violations, 0)
+        self.assertEqual(report.unresolved_violations, 0)
+
+    def test_failed_reverification_restores_original_event_and_reports_failure(self):
+        original = _make_touch(640, 900, TouchAction.DOWN, 0)
+        events_map = {1000: [original]}
+        blocks = _make_nf_block_areas([(0.0, 5.0)], cx=640, hw=100, hh=100)
+        chart = MagicMock(block_areas=blocks, judge_lines=[])
+        task = VerificationTask(TaskType.TAP_PRESS, 1000, 0, 1, 9, (640, 900), 0.0, None,
+                                event_timestamp_ms=1000, event_index=0)
+        fixed = VerificationTask(TaskType.TAP_PRESS, 1000, 0, 1, 9, (641, 900), 0.0, None)
+        with (
+            patch('algo.verify_nf.PathReplanner.replan_violations', return_value={0: fixed}),
+            patch('algo.verify_nf.SpatialVerifier.verify_task', side_effect=[
+                [MagicMock(timestamp_ms=1000, position=(640, 900), reason='NF overlap')],
+                [MagicMock()],
+            ]),
+            patch('builtins.print') as output,
+        ):
+            report = verify_algo3_output(events_map, chart, tasks=[task])
+        self.assertEqual(events_map[1000][0], original)
+        self.assertEqual(report.total_violations, 1)
+        self.assertEqual(report.unresolved_violations, 1)
+        self.assertTrue(any('[NF 修复失败]' in str(call) for call in output.call_args_list))
 
     def test_verify_with_prebuilt_tasks(self):
         """verify_algo3_output should accept pre-built tasks and skip TaskMapper."""

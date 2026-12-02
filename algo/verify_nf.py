@@ -32,6 +32,7 @@ from block_area import (
     SCREEN_W, SCREEN_H
 )
 from chart import Chart
+from note import Note
 
 
 # ============================================================================
@@ -358,6 +359,8 @@ class VerificationTask:
     angle: float
     line: Optional[tuple[tuple[float, float], tuple[float, float]]]
     reason: str = ''        # 违规原因（验证后填充）
+    event_timestamp_ms: Optional[int] = None
+    event_index: Optional[int] = None
 
 
 class TaskMapper:
@@ -375,84 +378,38 @@ class TaskMapper:
 
     def _build_tasks(self):
         """遍历所有事件，构建验证任务列表。"""
-        # 重建指针 → 音符类型的映射
-        # Algo3 中：TAP 来自 _tap(), FLICK 来自 _flick(), DRAG/HOLD 来自 _drag()
-        # 通过位置匹配推断音符类型
-        pointer_note_map: dict[int, dict] = {}  # pid → {note_type, note_id, angle, line}
+        pointer_note_map: dict[int, dict] = {}
 
-        for frame_ts in sorted(self.pos_calc.results.keys()):
-            for result in self.pos_calc.results[frame_ts]:
+        for frame_ts in sorted(self.pos_calc.results):
+            for event_index, result in enumerate(self.pos_calc.results[frame_ts]):
                 evt = result['event']
                 pid = evt.pointer
-                action = evt.action
                 pos = result['actual_pos']
 
-                if action == TouchAction.DOWN:
-                    # 推断音符类型：检查该位置属于哪种音符
+                if evt.action == TouchAction.DOWN:
                     info = self._identify_note_at(frame_ts, pos)
                     pointer_note_map[pid] = info
-
-                elif action == TouchAction.MOVE:
-                    info = pointer_note_map.get(pid, {})
                     note_type = info.get('note_type')
-                    if note_type is None:
+                    if note_type in (Note.TAP, Note.FLICK):
+                        task_type = TaskType.TAP_PRESS if note_type == Note.TAP else TaskType.FLICK_PRESS
+                        self.tasks.append(VerificationTask(
+                            task_type, frame_ts, pid, note_type, info['note_id'],
+                            pos, info['angle'], info['line'],
+                            event_timestamp_ms=frame_ts, event_index=event_index))
+                elif evt.action == TouchAction.MOVE:
+                    info = pointer_note_map.get(pid)
+                    if not info or info.get('note_type') is None:
                         continue
-
-                    # 确定任务类型
-                    if note_type == Note.FLICK:
-                        task_type = TaskType.FLICK_TRAJECTORY
-                    elif note_type in (Note.HOLD, Note.DRAG):
-                        task_type = TaskType.HOLD_MOVE
-                    else:
-                        task_type = TaskType.DRAG_MOVE
-
+                    note_type = info['note_type']
+                    task_type = (TaskType.FLICK_TRAJECTORY if note_type == Note.FLICK else
+                                 TaskType.HOLD_MOVE if note_type in (Note.HOLD, Note.DRAG) else
+                                 TaskType.DRAG_MOVE)
                     self.tasks.append(VerificationTask(
-                        task_type=task_type,
-                        timestamp_ms=frame_ts,
-                        pointer_id=pid,
-                        note_type=note_type,
-                        note_id=info.get('note_id', -1),
-                        position=pos,
-                        angle=info.get('angle', 0.0),
-                        line=info.get('line'),
-                    ))
-
-        # 补充 TAP/FLICK 按下点任务
-        for frame_ts in sorted(self.pos_calc.results.keys()):
-            for result in self.pos_calc.results[frame_ts]:
-                evt = result['event']
-                pid = evt.pointer
-                action = evt.action
-                pos = result['actual_pos']
-
-                if action == TouchAction.DOWN:
-                    info = pointer_note_map.get(pid, {})
-                    note_type = info.get('note_type')
-                    if note_type is None:
-                        continue
-
-                    if note_type == Note.TAP:
-                        self.tasks.append(VerificationTask(
-                            task_type=TaskType.TAP_PRESS,
-                            timestamp_ms=frame_ts,
-                            pointer_id=pid,
-                            note_type=Note.TAP,
-                            note_id=info.get('note_id', -1),
-                            position=pos,
-                            angle=info.get('angle', 0.0),
-                            line=info.get('line'),
-                        ))
-                    elif note_type == Note.FLICK:
-                        self.tasks.append(VerificationTask(
-                            task_type=TaskType.FLICK_PRESS,
-                            timestamp_ms=frame_ts,
-                            pointer_id=pid,
-                            note_type=Note.FLICK,
-                            note_id=info.get('note_id', -1),
-                            position=pos,
-                            angle=info.get('angle', 0.0),
-                            line=info.get('line'),
-                        ))
+                        task_type, frame_ts, pid, note_type, info['note_id'],
+                        pos, info['angle'], info['line'],
+                        event_timestamp_ms=frame_ts, event_index=event_index))
+                elif evt.action == TouchAction.UP:
+                    pointer_note_map.pop(pid, None)
 
     def _identify_note_at(self, timestamp_ms: int, pos: tuple[float, float]) -> dict:
         """根据时间和位置推断音符类型。
@@ -462,9 +419,11 @@ class TaskMapper:
         """
         best_match = None
         best_dist = float('inf')
+        note_id = 0
 
         for line in self.chart.judge_lines:
             for note in line.notes_above + line.notes_below:
+                note_id += 1
                 ms = round(line.seconds(note.time) * 1000)
                 if abs(ms - timestamp_ms) > 500:  # 500ms 窗口
                     continue
@@ -483,7 +442,7 @@ class TaskMapper:
                     ends = judge_line_ends(line.pos(note.time), line.angle(note.time))
                     best_match = {
                         'note_type': note.typ,
-                        'note_id': -1,  # 需从 chart 重新计数
+                        'note_id': note_id,
                         'angle': alpha,
                         'line': ends,
                     }
@@ -986,7 +945,8 @@ class PathReplanner:
             for task in tasks:
                 if (task.timestamp_ms == viol.timestamp_ms and
                     task.pointer_id == viol.pointer_id and
-                    task.note_id == viol.note_id):
+                    task.note_id == viol.note_id and
+                    task.task_type == viol.task_type):
                     matched_task = task
                     break
 
@@ -1075,25 +1035,82 @@ def verify_algo3_output(
         task_mapper = TaskMapper(chart, pos_calc)
         task_list = task_mapper.tasks
 
-    # Step 7: 空间验证
+    # Step 7: 按任务逐条检查，及时输出原始违规。
     verifier = SpatialVerifier(detector, nf_mapper, spatial_graph or SpatialGraph())
-    report = verifier.verify_all(task_list)
+    report = VerificationReport(nf_detected=detector.exists, nf_result=detector.result,
+                                total_tasks=len(task_list))
+    report.tasks_by_type = {}
+    for task in task_list:
+        report.tasks_by_type[task.task_type.value] = report.tasks_by_type.get(task.task_type.value, 0) + 1
+        for violation in verifier.verify_task(task) or []:
+            report.add_violation(violation)
+            note_name = {Note.TAP: 'TAP', Note.DRAG: 'DRAG', Note.FLICK: 'FLICK', Note.HOLD: 'HOLD'}.get(task.note_type, str(task.note_type))
+            print(f'[NF 原始违规] 类型={note_name} Note ID={task.note_id} 时间={violation.timestamp_ms}ms '
+                  f'指针={task.pointer_id} 实际坐标=({task.position[0]:.1f},{task.position[1]:.1f}) '
+                  f'原因={violation.reason}', flush=True)
 
-    # Step 8: 路径重规划（如果存在可修复违规）
-    if report.total_violations > 0:
+    verifier.report = report
+    verifier._generate_recommendations()
+
+    # Step 8: 应用重规划结果，并对写入后的实际事件坐标重新验证。
+    if report.violations:
         replanner = PathReplanner(chart, chart.block_areas)
         replanned = replanner.replan_violations(task_list, report.violations)
+        unresolved = 0
+        failed_indices = set()
+        for violation_index, fixed_task in replanned.items():
+            violation = report.violations[violation_index]
+            source_task = next((task for task in task_list
+                                if task.task_type == fixed_task.task_type
+                                and task.timestamp_ms == fixed_task.timestamp_ms
+                                and task.pointer_id == fixed_task.pointer_id
+                                and task.note_id == fixed_task.note_id
+                                and task.event_timestamp_ms is not None
+                                and task.event_index is not None), None)
+            source_timestamp = source_task.event_timestamp_ms if source_task else None
+            source_index = source_task.event_index if source_task else None
+            event_found = (source_task is not None
+                           and fixed_task.task_type in (TaskType.TAP_PRESS, TaskType.FLICK_PRESS)
+                           and source_timestamp in events_map and source_index is not None
+                           and source_index < len(events_map[source_timestamp])
+                           and events_map[source_timestamp][source_index].action == TouchAction.DOWN
+                           and events_map[source_timestamp][source_index].pointer == fixed_task.pointer_id)
+            original_event = None
+            if event_found:
+                original_event = events_map[source_timestamp][source_index]
+                events_map[source_timestamp][source_index] = original_event._replace(pos=fixed_task.position)
+            actual_task = None
+            if event_found:
+                actual_task = VerificationTask(
+                    fixed_task.task_type, fixed_task.timestamp_ms, fixed_task.pointer_id,
+                    fixed_task.note_type, fixed_task.note_id, events_map[source_timestamp][source_index].pos,
+                    fixed_task.angle, fixed_task.line, event_timestamp_ms=source_timestamp,
+                    event_index=source_index)
+            remaining = verifier.verify_task(actual_task) if actual_task else [violation]
+            if remaining:
+                if original_event is not None:
+                    events_map[source_timestamp][source_index] = original_event
+                failed_indices.add(violation_index)
+                unresolved += 1
+                print(f'[NF 修复失败] 类型={ {Note.TAP: "TAP", Note.DRAG: "DRAG", Note.FLICK: "FLICK", Note.HOLD: "HOLD"}.get(fixed_task.note_type, fixed_task.note_type) } Note ID={fixed_task.note_id} 时间={fixed_task.timestamp_ms}ms '
+                      f'指针={fixed_task.pointer_id} 坐标={fixed_task.position} 原因=写入后复验仍违规或未找到对应 DOWN', flush=True)
+            else:
+                if source_task:
+                    source_task.position = actual_task.position
+                print(f'[NF 修复成功] 类型={ {Note.TAP: "TAP", Note.DRAG: "DRAG", Note.FLICK: "FLICK", Note.HOLD: "HOLD"}.get(fixed_task.note_type, fixed_task.note_type) } Note ID={fixed_task.note_id} 时间={fixed_task.timestamp_ms}ms '
+                      f'指针={fixed_task.pointer_id} 修复坐标=({fixed_task.position[0]:.1f},{fixed_task.position[1]:.1f})', flush=True)
+        unresolved += len(report.violations) - len(replanned)
+        report.violations = [v for i, v in enumerate(report.violations) if i in failed_indices or i not in replanned]
+        report.total_violations = len(report.violations)
+        report.violations_by_type = {}
+        for violation in report.violations:
+            key = violation.violation_type.value
+            report.violations_by_type[key] = report.violations_by_type.get(key, 0) + 1
+        report.unresolved_violations = unresolved
         if replanned:
-            report.recommendations.append(
-                f'发现 {len(replanned)} 个可修复违规，建议应用重规划结果'
-            )
-        # 【P0】记录未解决的违规数量
-        total_unresolved = len(report.violations) - len(replanned)
-        report.unresolved_violations = total_unresolved
-        if total_unresolved > 0:
-            report.recommendations.append(
-                f'{total_unresolved} 个违规无法通过重规划修复，建议检查谱面设计或调整算法参数'
-            )
+            report.recommendations.append(f'成功应用并复验 {len(replanned) - len(failed_indices)} 个重规划坐标')
+        if unresolved:
+            report.recommendations.append(f'{unresolved} 个违规无法修复或复验失败')
 
     # 关联 Algo3 skipped 信息
     if algo3_skipped:
