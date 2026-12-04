@@ -15,8 +15,9 @@ from typing import Optional
 
 from catalog import Catalog
 from chart import Chart
+from chart_import import convert_chart_file
 from control import DeviceController
-from convert_rpe_to_org import ConversionError, convert_file, require_resident_directory
+from convert_rpe_to_org import ConversionError, require_resident_directory
 from extract import AssetsManager, Texture2D, TextAsset
 from solve import load_from_json, export_to_json
 from algo.verify_nf import PathReplanner, VirtualNoiseField
@@ -409,14 +410,15 @@ class App(ttk.Frame):
         for song in songs:
             try:
                 require_resident_directory(song)
-                sources = sorted(song.glob('Chart_?*_IC.json'))
+                sources = sorted(song.glob('Chart_?*_IC.json')) + sorted(song.glob('Chart_?*.pec'))
             except (OSError, ConversionError) as error:
                 failures.append(f'{song.name}: {error}')
                 continue
             for source in sources:
-                output = source.with_name(source.name.removesuffix('_IC.json') + '.json')
+                name = source.name.removesuffix('_IC.json') if source.name.endswith('_IC.json') else source.stem.removesuffix('_IC')
+                output = source.with_name(name + '.json')
                 try:
-                    notices = convert_file(source, output)
+                    notices = convert_chart_file(source, output)
                 except FileExistsError:
                     continue
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
