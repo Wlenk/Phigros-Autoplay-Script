@@ -1,11 +1,31 @@
+# Local Python environments
+.venv/
+venv/
+env/
+
+# Python bytecode and test/tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local application data and extracted game assets
 phigros_base.apk
-Assets
-Assets/Tracks
-RPESupResearch/Exoplanetary Mirage全点划/5129852734592264.jpg
-RPESupResearch/Exoplanetary Mirage全点划/5129852734592264.mp3
+Assets/
+/cache
+*.ans.json
+
+# Runtime and diagnostic logs
+*.log
+
+# Editor and operating system files
+.DS_Store
+.idea/
+.vscode/
+/Admissions
+Admissions/.DS_Store
 RPESupResearch/Exoplanetary Mirage全点划/output_dot_slash_fixed.json
-performance.log
-performance.log
-performance.log
-performance.log
-performance.log
